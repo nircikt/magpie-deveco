@@ -42,4 +42,4 @@ magpie quota
 node --test index.test.mjs enhanced.test.mjs cli-credential.test.mjs
 ```
 
-MIT 许可证，Copyright (c) 2026 nircikt。本仓库为独立实现与独立维护线，不含第三方署名与派生历史。
+MIT 许可证，Copyright (c) 2026 nircikt。
