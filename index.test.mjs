@@ -1,0 +1,462 @@
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { DevEcoAuthPlugin, _internal } from "./index.mjs";
+import {
+  DEFAULT_VISION_FALLBACK_MODEL,
+  decodeJwt,
+  europeanTimezone,
+  normalizeChatRequest,
+  parseModelConfig,
+  rewriteContextOverflowBody,
+  rewriteContextOverflowSseLine,
+} from "./normalize.mjs";
+
+const { createPlugin, ENDPOINTS, listenLoopback } = _internal;
+const STUDIO = ENDPOINTS.studio;
+const MAAS = `${STUDIO}/sse/codeGenie/maas/v2`;
+
+const b64url = (obj) =>
+  Buffer.from(JSON.stringify(obj))
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+
+const makeJwt = (claims = {}) =>
+  `${b64url({ alg: "HS256" })}.${b64url({
+    userId: "1234567",
+    userName: "alice",
+    exp: 1999999999,
+    ...claims,
+  })}.sig`;
+
+const JWT = makeJwt();
+
+const jsonRes = (status, body) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
+const MODEL_CONFIG = {
+  code: 200,
+  body: {
+    inner_models: [
+      {
+        protocol: "openai",
+        group_name: "GLM",
+        group_name_cn: "智谱 GLM",
+        model_configs: [
+          {
+            id: 1,
+            model_id: "GLM-5.3",
+            thinking_mode: "on",
+            input_modalities: ["text"],
+            context_window: 170000,
+            output: "32000",
+            tool_call_mode: "tool_calls",
+            reasoning_effort: '{"level":["low","high","max"],"default":"high"}',
+          },
+          {
+            id: 2,
+            model_id: "Qwen3_5_397B_A17B_w8a8_single",
+            thinking_mode: "off",
+            input_modalities: ["text", "image"],
+            context_window: 32768,
+            output: 8192,
+            tool_call_mode: "none",
+          },
+        ],
+        task_default_model_map: {
+          small_model: "GLM-5.3",
+          ui_verification: "Qwen3_5_397B_A17B_w8a8_single",
+          blacklist: "Qwen3_5_397B_A17B_w8a8_single",
+        },
+      },
+      {
+        protocol: "openai",
+        group_name: "DeepSeek",
+        group_name_cn: "深度求索",
+        model_configs: [
+          {
+            id: 3,
+            model_id: "DeepSeek-V4.1-Flash-1017",
+            thinking_mode: "on",
+            input_modalities: ["text", "image", "video"],
+            context_window: 1048576,
+            output: 131072,
+            tool_call_mode: "tool_calls",
+            reasoning_effort: '{"level":["low","high","max"],"default":"high"}',
+          },
+        ],
+      },
+    ],
+  },
+};
+
+function fakeStudio(over = {}) {
+  const calls = [];
+  const fetchImpl = async (input, init = {}) => {
+    const url = new URL(String(input));
+    const headers = new Headers(init.headers ?? {});
+    calls.push({ url, init, headers });
+    const route = `${init.method ?? "GET"} ${url.pathname}`;
+    if (over[route]) return over[route]({ url, init, headers, calls });
+    switch (route) {
+      case "GET /authrouter/auth/api/temptoken/check":
+        return new Response(JWT, { status: 200 });
+      case "GET /authrouter/auth/api/jwToken/check":
+        return jsonRes(200, {
+          status: true,
+          userInfo: {
+            accessToken: headers.get("refresh") === "true" ? "at-2" : "at-1",
+            refreshToken: "rt",
+            nationalCode: "cn ",
+            realName: true,
+          },
+        });
+      case "GET /codeGenie/modelConfig":
+        return jsonRes(200, MODEL_CONFIG);
+      default:
+        return jsonRes(200, { choices: [] });
+    }
+  };
+  return { calls, fetchImpl };
+}
+
+const makePlugin = (studio, extra = {}) =>
+  createPlugin({
+    fetchImpl: studio.fetchImpl,
+    listen: () => listenLoopback([0]),
+    timezone: () => "Asia/Shanghai",
+    ...extra,
+  });
+
+describe("config & exports", () => {
+  test("declares deveco provider with defaults and preserves user overrides", async () => {
+    const p = await DevEcoAuthPlugin();
+    const cfg = {};
+    await p.config(cfg);
+    assert.equal(cfg.provider.deveco.npm, "@ai-sdk/openai-compatible");
+    assert.equal(cfg.provider.deveco.api, MAAS);
+    assert.ok(cfg.provider.deveco.models["GLM-5.3"]);
+    assert.equal(p.auth.provider, "deveco");
+    assert.equal(p.provider.id, "deveco");
+
+    const custom = { provider: { deveco: { name: "My DevEco" } } };
+    await p.config(custom);
+    assert.deepEqual(custom.provider.deveco, { name: "My DevEco" });
+  });
+
+  test("chat.headers propagates sessionID for deveco provider only", async () => {
+    const p = await DevEcoAuthPlugin();
+    const out1 = { headers: {} };
+    await p["chat.headers"]({ model: { providerID: "deveco" }, sessionID: "ses-abc" }, out1);
+    assert.equal(out1.headers["x-deveco-session"], "ses-abc");
+
+    const out2 = { headers: {} };
+    await p["chat.headers"]({ model: { providerID: "other" }, sessionID: "ses-abc" }, out2);
+    assert.equal(out2.headers["x-deveco-session"], undefined);
+  });
+});
+
+describe("sign-in & refresh", () => {
+  test("oauth loopback handles wrong state, form POST callback, and exchanges tokens", async () => {
+    const studio = fakeStudio();
+    const p = makePlugin(studio, { now: () => 1_000 });
+    const flow = await p.auth.methods[0].authorize({}, {});
+    const authUrl = new URL(flow.url);
+    assert.equal(authUrl.origin + authUrl.pathname, `${STUDIO}/console/DevEcoIDE/apply`);
+    const state = authUrl.searchParams.get("code");
+    const port = authUrl.searchParams.get("port");
+
+    const pending = flow.callback();
+    const cbUrl = `http://127.0.0.1:${port}/callback`;
+
+    const wrong = await fetch(`${cbUrl}?code=wrong&tempToken=x&siteId=1`, { redirect: "manual" });
+    assert.equal(wrong.status, 400);
+
+    const ok = await fetch(cbUrl, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ code: state, tempToken: "tt-1&extra=1", siteId: "1" }),
+    });
+    assert.equal(ok.status, 302);
+    assert.equal(ok.headers.get("location"), `${STUDIO}/console/DevEcoCode/loginSuccess`);
+
+    const result = await pending;
+    assert.equal(result.type, "success");
+    assert.equal(result.access, "at-1");
+    assert.equal(result.refresh, JWT);
+    assert.equal(result.accountId, "alice");
+    assert.equal(result.uid, "1234567");
+    assert.equal(result.expires, 1_000 + 30 * 60 * 1000);
+  });
+
+  test("rejects non-CN or unverified accounts cleanly", async () => {
+    const nonCn = fakeStudio({
+      "GET /authrouter/auth/api/jwToken/check": () =>
+        jsonRes(200, {
+          status: true,
+          userInfo: { accessToken: "at", nationalCode: "SG", realName: true },
+        }),
+    });
+    const p1 = makePlugin(nonCn);
+    const r1 = await p1.auth.methods[1].authorize({ jwtToken: JWT });
+    assert.equal(r1.type, "failed");
+    assert.match(r1.error, /中国大陆/);
+
+    const unverified = fakeStudio({
+      "GET /authrouter/auth/api/jwToken/check": () =>
+        jsonRes(200, {
+          status: true,
+          userInfo: { accessToken: "at", nationalCode: "CN", realName: false },
+        }),
+    });
+    const p2 = makePlugin(unverified);
+    const r2 = await p2.auth.methods[1].authorize({ jwtToken: JSON.stringify({ jwt: JWT }) });
+    assert.equal(r2.type, "failed");
+    assert.match(r2.error, /实名认证/);
+  });
+
+  test("refresh renews access token and keeps JWT; rejects expired JWT", async () => {
+    const studio = fakeStudio();
+    const p = makePlugin(studio, { now: () => 50_000 });
+    const renewed = await p.auth.refresh({ type: "oauth", access: "at-1", refresh: JWT, expires: 1000 });
+    assert.equal(renewed.access, "at-2");
+    assert.equal(renewed.refresh, JWT);
+    assert.equal(renewed.expires, 50_000 + 30 * 60 * 1000);
+
+    const expiredJwt = makeJwt({ exp: 1 });
+    await assert.rejects(
+      () => p.auth.refresh({ type: "oauth", access: "at-1", refresh: expiredJwt, expires: 1000 }),
+      (err) => err.signIn === "expired",
+    );
+  });
+});
+
+describe("models & normalization", () => {
+  test("parses modelConfig, excludes blacklist, preserves variants and vision fallback", () => {
+    const parsed = parseModelConfig(MODEL_CONFIG);
+    assert.ok(parsed.models["GLM-5.3"]);
+    assert.ok(parsed.models["DeepSeek-V4.1-Flash-1017"]);
+    assert.equal(parsed.models["Qwen3_5_397B_A17B_w8a8_single"], undefined);
+    assert.equal(parsed.visionModel, "Qwen3_5_397B_A17B_w8a8_single");
+    assert.deepEqual(Object.keys(parsed.models["GLM-5.3"].variants), ["low", "high", "max"]);
+  });
+
+  test("normalizes developer role, max_completion_tokens, tool_choice, reasoning, and </think>", () => {
+    const modelInfo = parseModelConfig(MODEL_CONFIG).models["GLM-5.3"];
+    const out = normalizeChatRequest(
+      {
+        model: "GLM-5.3",
+        max_completion_tokens: 99999,
+        reasoning_effort: "medium",
+        tool_choice: { type: "function", function: { name: "read_file" } },
+        tools: [
+          { type: "function", function: { name: "read_file" } },
+          { type: "function", function: { name: "bash" } },
+        ],
+        messages: [
+          { role: "developer", content: "sys" },
+          { role: "assistant", content: "hmm</think>final answer" },
+          { role: "user", content: "hi" },
+        ],
+      },
+      modelInfo,
+      DEFAULT_VISION_FALLBACK_MODEL,
+    );
+
+    assert.equal(out.body.messages[0].role, "system");
+    assert.equal(out.body.messages[1].content, "final answer");
+    assert.equal(out.body.max_completion_tokens, undefined);
+    assert.equal(out.body.max_tokens, 32000);
+    assert.equal(out.body.reasoning_effort, "high"); // medium snaps to high when [low, high, max]
+    assert.deepEqual(out.body.thinking, { type: "enabled" });
+    assert.deepEqual(out.body.chat_template_kwargs, { enable_thinking: true });
+    assert.equal(out.body.tool_choice, "required");
+    assert.equal(out.body.tools.length, 1);
+    assert.equal(out.body.tools[0].function.name, "read_file");
+  });
+
+  test("vision routing redirects current-turn image on text-only model and strips old images", () => {
+    const modelInfo = parseModelConfig(MODEL_CONFIG).models["GLM-5.3"];
+    const curImg = normalizeChatRequest(
+      {
+        model: "GLM-5.3",
+        tools: [{ type: "function", function: { name: "bash" } }],
+        tool_choice: "auto",
+        messages: [
+          { role: "user", content: [{ type: "text", text: "see?" }, { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }] },
+        ],
+      },
+      modelInfo,
+      DEFAULT_VISION_FALLBACK_MODEL,
+    );
+    assert.equal(curImg.upstreamModel, DEFAULT_VISION_FALLBACK_MODEL);
+    assert.equal(curImg.body.model, DEFAULT_VISION_FALLBACK_MODEL);
+    assert.equal(curImg.body.tools, undefined);
+    assert.equal(curImg.body.tool_choice, undefined);
+
+    const oldImg = normalizeChatRequest(
+      {
+        model: "GLM-5.3",
+        messages: [
+          { role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }] },
+          { role: "assistant", content: "looked at it" },
+          { role: "user", content: "follow-up text" },
+        ],
+      },
+      modelInfo,
+      DEFAULT_VISION_FALLBACK_MODEL,
+    );
+    assert.equal(oldImg.upstreamModel, "GLM-5.3");
+    assert.deepEqual(oldImg.body.messages[0].content, [{ type: "text", text: "[图片]" }]);
+  });
+
+  test("rewrites OverLimitRequestBody in JSON body and SSE chunks", () => {
+    const bodyOut = rewriteContextOverflowBody(
+      JSON.stringify({ error: { type: "OverLimitRequestBody", code: "400", message: "当前对话达到上下文容量上限" } }),
+    );
+    const parsedBody = JSON.parse(bodyOut);
+    assert.equal(parsedBody.error.code, "context_length_exceeded");
+    assert.equal(parsedBody.error.type, "invalid_request_error");
+
+    const sseLine =
+      'data: {"type":"error","error":{"type":"OverLimitRequestBody","code":"400","message":"当前对话达到上下文容量上限"}}';
+    const rewrittenLine = rewriteContextOverflowSseLine(sseLine);
+    const parsedSse = JSON.parse(rewrittenLine.slice(6));
+    assert.equal(parsedSse.error.code, "context_length_exceeded");
+  });
+});
+
+describe("loader fetch, queue release, 401 retry & timezone", () => {
+  const auth = { type: "oauth", access: "at-1", refresh: JWT, expires: 60 * 60 * 1000 };
+
+  test("streams response, pins Chat-Id per session, calls exitSessionQueue on completion, and handles no-stream", async () => {
+    const studio = fakeStudio({
+      "POST /sse/codeGenie/maas/v2/chat/completions": () =>
+        new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'));
+              c.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+              c.close();
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/event-stream", "content-length": "999" } },
+        ),
+    });
+    const p = makePlugin(studio, { now: () => 0 });
+    await p.provider.models({ models: {} }, { auth });
+    const loaded = await p.auth.loader(async () => auth);
+
+    const res1 = await loaded.fetch(`${MAAS}/chat/completions`, {
+      method: "POST",
+      headers: { "x-deveco-session": "ses_1" },
+      body: JSON.stringify({ model: "GLM-5.3", stream: true, messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(res1.headers.get("content-length"), null);
+    assert.equal(studio.calls.some((c) => c.url.pathname.endsWith("/exitSessionQueue")), false);
+    const text = await res1.text();
+    assert.ok(text.includes("[DONE]"));
+
+    await new Promise((r) => setTimeout(r, 10));
+    const exit = studio.calls.find((c) => c.url.pathname.endsWith("/exitSessionQueue"));
+    assert.ok(exit);
+    assert.equal(exit.url.searchParams.get("modelId"), "GLM-5.3");
+
+    const firstChat = studio.calls.find((c) => c.url.pathname.endsWith("/chat/completions"));
+    await loaded.fetch(`${MAAS}/chat/completions`, {
+      method: "POST",
+      headers: { "x-deveco-session": "ses_1" },
+      body: JSON.stringify({ model: "GLM-5.3", messages: [{ role: "user", content: "next" }] }),
+    });
+    const secondChat = studio.calls.find((c) => c.url.pathname.endsWith("/no-stream/chat/completions"));
+    assert.ok(secondChat);
+    assert.equal(secondChat.headers.get("Chat-Id"), firstChat.headers.get("Chat-Id"));
+  });
+
+  test("retries once with refreshed access token on upstream 401", async () => {
+    let chatCalls = 0;
+    const studio = fakeStudio({
+      "POST /sse/codeGenie/maas/v2/chat/completions": ({ headers }) => {
+        chatCalls++;
+        if (headers.get("authorization") === "Bearer at-1") {
+          return jsonRes(401, { error: { message: "expired" } });
+        }
+        return jsonRes(200, { choices: [{ delta: { content: "retried" } }] });
+      },
+    });
+    const p = makePlugin(studio, { now: () => 0 });
+    const loaded = await p.auth.loader(async () => auth);
+    const res = await loaded.fetch(`${MAAS}/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "GLM-5.3", stream: true, messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(chatCalls, 2);
+  });
+
+  test("blocks European timezone with 451 and X-Magpie-Sign-In: kept", async () => {
+    assert.equal(europeanTimezone("Europe/Berlin"), true);
+    assert.equal(europeanTimezone("Asia/Shanghai"), false);
+    const studio = fakeStudio();
+    const p = makePlugin(studio, { timezone: () => "Europe/Paris" });
+    const loaded = await p.auth.loader(async () => auth);
+    const res = await loaded.fetch(`${MAAS}/chat/completions`, { method: "POST", body: "{}" });
+    assert.equal(res.status, 451);
+    assert.equal(res.headers.get("X-Magpie-Sign-In"), "kept");
+    assert.equal(studio.calls.length, 0);
+  });
+});
+
+describe("usage", () => {
+  const auth = { type: "oauth", access: "at-1", refresh: JWT, expires: 60 * 60 * 1000, username: "alice" };
+
+  test("reads credit balance and falls back to quota windows on 409", async () => {
+    const creditStudio = fakeStudio({
+      "POST /codeGenie/credit/query": () =>
+        jsonRes(200, { code: 200, data: { availableCredit: "70", totalUsedCredit: 30, totalGrantedCredit: 100 } }),
+    });
+    const u1 = await makePlugin(creditStudio, { now: () => 0 }).auth.usage(async () => auth);
+    assert.equal(u1.user, "alice");
+    assert.equal(u1.windows[0].balance, 70);
+    assert.equal(u1.windows[0].unit, "积分");
+
+    const quotaStudio = fakeStudio({
+      "POST /codeGenie/credit/query": () => jsonRes(200, { code: 409 }),
+      "POST /sse/codeGenie/queryUsageQuota": () =>
+        jsonRes(200, {
+          data: {
+            userHourly: {
+              enabled: true,
+              nextResetTime: "2026-12-13T12:00:00Z",
+              usage: { tokens: { total: 200, used: 50 } },
+            },
+          },
+        }),
+    });
+    const u2 = await makePlugin(quotaStudio, { now: () => 0 }).auth.usage(async () => auth);
+    assert.equal(u2.windows.length, 1);
+    assert.equal(u2.windows[0].used, 25);
+    assert.equal(u2.windows[0].amount, 50);
+    assert.equal(u2.windows[0].limit, 200);
+  });
+
+  test("marks signIn expired on 401 and kept on 500", async () => {
+    const s401 = fakeStudio({ "POST /codeGenie/credit/query": () => jsonRes(200, { code: 401 }) });
+    const u401 = await makePlugin(s401, { now: () => 0 }).auth.usage(async () => auth);
+    assert.equal(u401.signIn, "expired");
+
+    const s500 = fakeStudio({ "POST /codeGenie/credit/query": () => jsonRes(500, { code: 500, message: "busy" }) });
+    const u500 = await makePlugin(s500, { now: () => 0 }).auth.usage(async () => auth);
+    assert.equal(u500.signIn, "kept");
+  });
+
+  test("decodeJwt decodes payload safely", () => {
+    assert.equal(decodeJwt(JWT).userName, "alice");
+    assert.deepEqual(decodeJwt("invalid"), {});
+  });
+});
