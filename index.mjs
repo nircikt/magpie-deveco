@@ -29,11 +29,13 @@ import {
   newUpstreamTaskId,
   normalizeAffinityId,
   normalizeChatRequest,
+  normalizeContextOverflowPayload,
   parseModelConfig,
   rewriteContextOverflowBody,
   rewriteContextOverflowSseLine,
   upstreamSessionId,
 } from "./normalize.mjs";
+import { TurnGate } from "./src/turn-gate.mjs";
 
 const PROVIDER = "deveco";
 const NPM = "@ai-sdk/openai-compatible";
@@ -48,7 +50,22 @@ const PORTS = [10101, 34567, 34568, 34569, 34570];
 const IDLE_TIMEOUT_MS = 120_000;
 const IDLE_POLL_MS = 5_000;
 const MAX_SSE_CARRY = 1024 * 1024;
+const EXIT_QUEUE_GRACE_MS = 3_000;
 const OPENAI_SUCCESS_CODES = new Set(["0", "200", "ok", "success", "okay"]);
+const isSuccessCode = (code) =>
+  code === undefined ||
+  code === null ||
+  OPENAI_SUCCESS_CODES.has(String(code).trim().toLowerCase());
+const TURN_COOLDOWN_MS = 1_000;
+const TURN_QUEUE_MAX = 3;
+const CATALOG_TTL_MS = 10 * 60_000;
+const CATALOG_FAIL_TTL_MS = 30_000;
+const RATE_LIMIT_RETRY_AFTER_SEC = 20;
+const UPSTREAM_TTFB_TIMEOUT_MS = 60_000;
+const USAGE_SUCCESS_TTL_MS = 60_000;
+const USAGE_FAIL_TTL_MS = 5_000;
+const RATE_LIMIT_TEXT_RE =
+  /rate[\s_-]*limit|rate[\s_-]*exceeded|too many requests|new session request|high demand|server.*overload|限流|频繁|新会话|请求频率/i;
 
 const AUTH_HEADERS = {
   "User-Agent":
@@ -116,10 +133,11 @@ function waitForCallback(server, { state, timeoutMs = LOGIN_WAIT_MS, signal } = 
 
   return new Promise((resolve, reject) => {
     let settled = false;
+    let timer = null;
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       signal?.removeEventListener?.("abort", onAbort);
       fn(value);
     };
@@ -128,7 +146,7 @@ function waitForCallback(server, { state, timeoutMs = LOGIN_WAIT_MS, signal } = 
     if (signal?.aborted) return onAbort();
     signal?.addEventListener?.("abort", onAbort, { once: true });
 
-    const timer = setTimeout(
+    timer = setTimeout(
       () => finish(reject, new Error(`登录超时：${Math.round(timeoutMs / 1000)} 秒内未收到浏览器回调`)),
       timeoutMs,
     );
@@ -295,18 +313,20 @@ async function signedIn(fetchImpl, jwt, now = Date.now()) {
 
 // --- Response wrappers -------------------------------------------------------
 
-function wrapStreamingResponse(res, onEnd, signal) {
+async function wrapStreamingResponse(res, onEnd, signal) {
   let finished = false;
+  let finishPromise = null;
   const finish = () => {
-    if (finished) return;
-    finished = true;
-    try {
-      onEnd();
-    } catch {}
+    if (!finishPromise) {
+      finishPromise = Promise.resolve()
+        .then(onEnd)
+        .catch(() => {});
+    }
+    return finishPromise;
   };
 
   if (!res.body) {
-    finish();
+    await finish();
     return res;
   }
 
@@ -337,6 +357,7 @@ function wrapStreamingResponse(res, onEnd, signal) {
     finished = true;
     cleanup();
     reader.cancel().catch(() => {});
+    void finish();
     try {
       controllerRef?.error(new Error("aborted"));
     } catch {}
@@ -354,11 +375,22 @@ function wrapStreamingResponse(res, onEnd, signal) {
       void controller;
     },
     cancel(reason) {
+      if (finished) return finish();
       finished = true;
       cleanup();
-      return reader.cancel(reason);
+      return reader.cancel(reason).catch(() => {}).then(() => finish());
     },
   });
+
+  async function waitForDemand(controller) {
+    while (
+      controller.desiredSize !== null &&
+      controller.desiredSize <= 0 &&
+      !finished
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  }
 
   async function pump() {
     try {
@@ -367,12 +399,13 @@ function wrapStreamingResponse(res, onEnd, signal) {
         if (pending.length > MAX_SSE_CARRY) throw new Error("DevEco SSE carry overflow");
         const { done, value } = await Promise.race([reader.read(), idlePromise]);
         if (done) {
+          finished = true;
           if (pending) {
             controllerRef.enqueue(encoder.encode(rewriteContextOverflowSseLine(pending)));
             pending = "";
           }
-          finish();
           cleanup();
+          await finish();
           controllerRef.close();
           return;
         }
@@ -384,6 +417,10 @@ function wrapStreamingResponse(res, onEnd, signal) {
           let realData = false;
           for (const line of lines) {
             const bare = line.endsWith("\r") ? line.slice(0, -1) : line;
+            if (/^\s*:/.test(bare)) {
+              realData = true;
+              continue;
+            }
             const m = /^data:\s*(.*)$/.exec(bare);
             if (m && m[1] && m[1] !== "[DONE]") {
               realData = true;
@@ -406,6 +443,7 @@ function wrapStreamingResponse(res, onEnd, signal) {
           }
           if (realData) lastDataAt = Date.now();
           const rewritten = lines.map((line) => rewriteContextOverflowSseLine(line)).join("\n") + "\n";
+          await waitForDemand(controllerRef);
           controllerRef.enqueue(encoder.encode(rewritten));
         }
       }
@@ -414,6 +452,7 @@ function wrapStreamingResponse(res, onEnd, signal) {
         finished = true;
         cleanup();
         reader.cancel().catch(() => {});
+        await finish();
         controllerRef.error(err);
       }
     }
@@ -422,10 +461,92 @@ function wrapStreamingResponse(res, onEnd, signal) {
   const headers = new Headers(res.headers);
   headers.delete("content-length");
   headers.delete("content-encoding");
+  headers.delete("transfer-encoding");
   return new Response(stream, {
     status: res.status,
     statusText: res.statusText,
     headers,
+  });
+}
+
+async function wrapBodyCompletion(res, onEnd) {
+  if (!res.body) {
+    await onEnd();
+    return res;
+  }
+  let ended = false;
+  let endPromise = null;
+  const finish = () => {
+    if (!endPromise) endPromise = Promise.resolve().then(onEnd).catch(() => {});
+    return endPromise;
+  };
+  const reader = res.body.getReader();
+  const stream = new ReadableStream({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          if (!ended) {
+            ended = true;
+            await finish();
+          }
+          controller.close();
+          return;
+        }
+        controller.enqueue(value);
+      } catch (err) {
+        if (!ended) {
+          ended = true;
+          await finish();
+        }
+        controller.error(err);
+      }
+    },
+    cancel(reason) {
+      if (ended) return finish();
+      ended = true;
+      return reader.cancel(reason).catch(() => {}).then(() => finish());
+    },
+  });
+  const headers = new Headers(res.headers);
+  headers.delete("content-length");
+  headers.delete("transfer-encoding");
+  return new Response(stream, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
+}
+
+async function looksLikeSse(res) {
+  if (!res.body) return false;
+  const reader = res.clone().body.getReader();
+  try {
+    const { value } = await reader.read();
+    if (!value) return false;
+    const text = new TextDecoder().decode(value, { stream: true }).replace(/^\uFEFF/, "");
+    return /^\s*(?:data:|event:|id:|retry:|:)/m.test(text);
+  } catch {
+    return false;
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
+}
+
+function fetchWithTtfbTimeout(fetchImpl, url, init, timeoutMs) {
+  const controller = new AbortController();
+  const parent = init?.signal;
+  const abort = () => controller.abort(parent?.reason);
+  if (parent?.aborted) abort();
+  else parent?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(
+    () => controller.abort(new Error("DevEco upstream TTFB timeout")),
+    Math.max(1, timeoutMs),
+  );
+  timer.unref?.();
+  return fetchImpl(url, { ...init, signal: controller.signal }).finally(() => {
+    clearTimeout(timer);
+    parent?.removeEventListener?.("abort", abort);
   });
 }
 
@@ -434,11 +555,27 @@ function wrapStreamingResponse(res, onEnd, signal) {
 function asApiError(status, payload, retryAfter) {
   const err = payload?.error && typeof payload.error === "object" ? payload.error : payload;
   const code = String(err?.code ?? err?.error_code ?? payload?.code ?? "");
-  const message = err?.message ?? payload?.message ?? "DevEco 上游返回业务错误";
+  const overflow = normalizeContextOverflowPayload(payload);
+  const message =
+    overflow?.error?.message ??
+    err?.message ??
+    payload?.message ??
+    "DevEco 上游返回业务错误";
+  if (overflow) {
+    const out = Object.assign(new Error(message), {
+      status: 400,
+      code: overflow.error?.code ?? "context_length_exceeded",
+      overflow,
+    });
+    if (retryAfter) out.retryAfter = retryAfter;
+    return out;
+  }
   const lower = code.toLowerCase();
   let mapped = status;
   if (/401|unauthor|token.*expire|login.*expire/i.test(code) || /未登录|登录已过期|登录失效/.test(message)) mapped = 401;
-  else if (/429|rate|overlimit|too many|限流|频繁/.test(lower + message)) mapped = 429;
+  else if (RATE_LIMIT_TEXT_RE.test(lower + " " + message)) {
+    mapped = 429;
+  }
   else if (/not.*found|model.*not.*support|unsupported|模型.*不支持/.test(lower + message)) mapped = 404;
   else if (mapped === 200) mapped = 502;
   const out = Object.assign(new Error(message), { status: mapped, code: code || undefined });
@@ -450,6 +587,7 @@ async function normalizeBusinessEnvelope(res) {
   if (res.status !== 200) return res;
   const ct = (res.headers.get("content-type") ?? "").toLowerCase();
   if (!ct.includes("json") && !ct.includes("text/plain")) return res;
+  if (await looksLikeSse(res)) return res;
   let text;
   try {
     text = await res.clone().text();
@@ -468,32 +606,78 @@ async function normalizeBusinessEnvelope(res) {
     (payload?.error &&
       typeof payload.error === "object" &&
       (payload.error.message || payload.error.code)) ||
-    (code !== undefined &&
-      code !== null &&
-      !OPENAI_SUCCESS_CODES.has(String(code).toLowerCase()));
+    !isSuccessCode(code);
   if (!bad) return res;
 
   const err = asApiError(200, payload, res.headers.get("retry-after"));
   const headers = new Headers({ "content-type": "application/json" });
   headers.set("X-Magpie-Sign-In", err.status === 401 ? "expired" : "kept");
   if (err.status === 429) {
-    headers.set("Retry-After", String(retryAfterOf(err) || 1));
+    headers.set("Retry-After", String(retryAfterOf(err) || RATE_LIMIT_RETRY_AFTER_SEC));
   }
   return new Response(
-    JSON.stringify({ error: { message: err.message, type: "upstream_error", code: err.code } }),
+    err.overflow
+      ? JSON.stringify(err.overflow)
+      : JSON.stringify({
+          error: {
+            message: err.message,
+            type: err.status === 400 ? "invalid_request_error" : "upstream_error",
+            code: err.code,
+          },
+        }),
     { status: err.status, headers },
   );
 }
 
 function retryAfterOf(err) {
-  const v = Number(err?.retryAfter);
-  return Number.isFinite(v) && v > 0 ? v : null;
+  const raw = err?.retryAfter;
+  const v = Number(raw);
+  if (Number.isFinite(v) && v > 0) return v;
+  const at = Date.parse(String(raw ?? ""));
+  if (!Number.isFinite(at)) return null;
+  return Math.max(1, Math.ceil((at - Date.now()) / 1000));
+}
+
+async function normalizeRateLimitResponse(res) {
+  if (res.status !== 429 && res.status !== 403) return res;
+  let text = "";
+  let payload;
+  if (res.status === 403) {
+    try {
+      text = await res.clone().text();
+      payload = JSON.parse(text);
+    } catch {}
+  }
+  const detail =
+    payload?.error?.message ??
+    payload?.message ??
+    (typeof payload?.error === "string" ? payload.error : "") ??
+    "";
+  if (res.status === 403 && !RATE_LIMIT_TEXT_RE.test(`${detail} ${text}`)) return res;
+  const headers = new Headers(res.headers);
+  if (!retryAfterOf({ retryAfter: headers.get("retry-after") })) {
+    headers.set("Retry-After", String(RATE_LIMIT_RETRY_AFTER_SEC));
+  }
+  headers.set("X-Magpie-Sign-In", "kept");
+  if (res.status === 403) {
+    return new Response(
+      JSON.stringify({
+        error: { message: detail || "DevEco 请求频率超限，请稍后重试。", type: "rate_limit_error" },
+      }),
+      { status: 429, headers },
+    );
+  }
+  return new Response(res.body, {
+    status: 429,
+    statusText: res.statusText,
+    headers,
+  });
 }
 
 // 401 刷新后的重放闸：计费 POST 禁止自动重发（双倍计费）；
 // token 刷新使凭据已变，流式按 Chat-Id/Session-Id 幂等，最多放行一次。
-function shouldReplayAfter401({ isStream, auth, refreshSucceeded }) {
-  if (!refreshSucceeded || !auth?.refresh) return false;
+function shouldReplayAfter401({ isStream, auth, refreshSucceeded, allowReplay }) {
+  if (!allowReplay || !refreshSucceeded || !auth?.refresh) return false;
   return isStream === true;
 }
 
@@ -550,6 +734,25 @@ export function createPlugin({
   const refreshing = new Map();
   // Per-account parsed model catalog keyed by JWT (or "default")
   const catalogs = new Map();
+  const catalogLoading = new Map();
+  const catalogFetchedAt = new Map();
+  const catalogFailedAt = new Map();
+  const catalogRetryAt = new Map();
+  const usageCache = new Map();
+  const usageLoading = new Map();
+  const usageFailedAt = new Map();
+  const usageFailure = new Map();
+  const turnGate = new TurnGate({
+    concurrency: Math.max(1, Math.floor(Number(options?.maxConcurrency) || 1)),
+    cooldownMs:
+      options?.turnCooldownMs === undefined
+        ? TURN_COOLDOWN_MS
+        : Math.max(0, Number(options.turnCooldownMs) || 0),
+    maxQueue:
+      options?.turnQueueMax === undefined
+        ? TURN_QUEUE_MAX
+        : Math.max(0, Math.floor(Number(options.turnQueueMax) || 0)),
+  });
 
   const defaultProject = defaultProjectId(projectSeed);
   const improvementEnabled = Boolean(options?.toolImprovement);
@@ -622,12 +825,25 @@ export function createPlugin({
         },
         signal: AbortSignal.timeout(5000),
       })
-        .then((r) => {
-          if (!r.ok && retriesLeft > 0) {
+        .then(async (r) => {
+          const text = await r.text().catch(() => "");
+          let payload;
+          try {
+            payload = JSON.parse(text);
+          } catch {}
+          const code = payload?.code ?? payload?.error?.code ?? payload?.errorCode;
+          const bad =
+            !r.ok ||
+            payload?.success === false ||
+            (code !== undefined &&
+              code !== null &&
+              !OPENAI_SUCCESS_CODES.has(String(code).toLowerCase()));
+          if (bad && retriesLeft > 0) {
             return new Promise((resolve) => setTimeout(resolve, 500)).then(() =>
               attempt(retriesLeft - 1),
             );
           }
+          return undefined;
         })
         .catch(() => {
           if (retriesLeft > 0) {
@@ -637,7 +853,14 @@ export function createPlugin({
           }
         });
 
-    return attempt(1);
+    const release = attempt(1).catch(() => {});
+    return Promise.race([
+      release,
+      new Promise((resolve) => {
+        const timer = setTimeout(resolve, EXIT_QUEUE_GRACE_MS);
+        timer.unref?.();
+      }),
+    ]).catch(() => {});
   };
 
   const chat = async (getAuth, input, init) => {
@@ -700,6 +923,7 @@ export function createPlugin({
     let body = init?.body;
     let parsedBody = null;
     let upstreamModel = "";
+    let requestedModel = "";
     let isStream = true;
     const isChatCompletions = /\/chat\/completions\/?$/.test(url.pathname);
 
@@ -707,7 +931,7 @@ export function createPlugin({
       try {
         parsedBody = JSON.parse(body);
         isStream = parsedBody.stream === true;
-        const requestedModel = typeof parsedBody.model === "string" ? parsedBody.model : "";
+        requestedModel = typeof parsedBody.model === "string" ? parsedBody.model.trim() : "";
         const acctCatalog = catalogs.get(accountKey(auth));
         const modelInfo =
           acctCatalog?.allModels?.[requestedModel] ??
@@ -734,18 +958,38 @@ export function createPlugin({
       }
     }
 
+    if (isChatCompletions && !upstreamModel) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: "DevEco 请求缺少有效的 model 字段。",
+            type: "invalid_request_error",
+          },
+        }),
+        {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        },
+      );
+    }
+
     const convKey =
       (rawExplicitSession && normalizeAffinityId(rawExplicitSession)) ||
-      conversationKey(parsedBody);
+      conversationKey(parsedBody, defaultProject);
     const sessionId = upstreamSessionId(convKey);
+    const chatKey = `${accountKey(auth)}:${convKey}`;
 
-    let chatId = chatIds.get(convKey);
+    let chatId = chatIds.get(chatKey);
+    if (chatId) {
+      chatIds.delete(chatKey);
+      chatIds.set(chatKey, chatId);
+    }
     if (!chatId) {
       if (chatIds.size >= 500) {
         chatIds.delete(chatIds.keys().next().value);
       }
       chatId = hex();
-      chatIds.set(convKey, chatId);
+      chatIds.set(chatKey, chatId);
     }
 
     const incomingTask = headers.get("x-deveco-task");
@@ -768,25 +1012,117 @@ export function createPlugin({
     headers.set("User-Agent", `deveco/${CLIENT_VERSION}`);
     headers.set("X-DevEco-Improvement-Enabled", String(improvementEnabled));
 
-    let res = await fetchImpl(url, { ...init, headers, body });
+    const gateKey = accountKey(auth);
+    const admitted = await turnGate.acquire(gateKey, init?.signal);
+    if (admitted === "abandoned") {
+      return new Response(
+        JSON.stringify({ error: { message: "请求已取消", type: "canceled" } }),
+        {
+          status: 499,
+          headers: {
+            "content-type": "application/json",
+            "X-Magpie-Sign-In": "kept",
+          },
+        },
+      );
+    }
+    if (admitted === "queue-full") {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: "DevEco 请求排队已满，请稍后重试。",
+            type: "rate_limit_error",
+          },
+        }),
+        {
+          status: 429,
+          headers: {
+            "content-type": "application/json",
+            "Retry-After": "2",
+            "X-Magpie-Sign-In": "kept",
+          },
+        },
+      );
+    }
 
-    // 401 刷新：计费 POST 禁止自动重发（技能 §4/B1，双倍计费）。
-    // token 刷新使凭据已变，流式按 Chat-Id/Session-Id 幂等，最多放行一次；
-    // 非流式生成请求一律不再重放，直接把 401 交给宿主路由其他账号。
-    // 刷新成功但不再重放时，仍把新 access 交给宿主下次使用（persistRenewed 已落库）。
+    let released = false;
+    const finishTurn = async () => {
+      if (released) return;
+      released = true;
+      try {
+        if (upstreamModel) {
+          await exitQueue(access, upstreamModel, sessionId, chatId, taskId);
+        }
+      } finally {
+        turnGate.release(gateKey);
+      }
+    };
+
+    let res;
+    try {
+      res = await fetchWithTtfbTimeout(
+        fetchImpl,
+        url,
+        { ...init, headers, body },
+        options?.ttfbTimeoutMs ?? UPSTREAM_TTFB_TIMEOUT_MS,
+      );
+    } catch (err) {
+      await finishTurn();
+      const canceled = init?.signal?.aborted === true;
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: canceled ? "请求已取消" : `DevEco 上游连接失败：${err?.message ?? String(err)}`,
+            type: canceled ? "canceled" : "upstream_error",
+          },
+        }),
+        {
+          status: canceled ? 499 : 503,
+          headers: {
+            "content-type": "application/json",
+            "X-Magpie-Sign-In": "kept",
+          },
+        },
+      );
+    }
+
+    // 先归一 200 + JSON 认证信封，再进入与 HTTP 401 相同的刷新状态机。
+    res = await normalizeBusinessEnvelope(res);
     if (res.status === 401 && auth?.refresh) {
       try {
         const refreshedAccess = await accessOf(auth, true);
-        if (shouldReplayAfter401({ isStream, auth, refreshSucceeded: !!refreshedAccess })) {
+        if (
+          shouldReplayAfter401({
+            isStream,
+            auth,
+            refreshSucceeded: !!refreshedAccess,
+            allowReplay: options?.allowAuthReplay === true,
+          })
+        ) {
+          await res.body?.cancel().catch(() => {});
           access = refreshedAccess;
           headers.set("authorization", `Bearer ${access}`);
-          res = await fetchImpl(url, { ...init, headers, body });
+          res = await fetchWithTtfbTimeout(
+            fetchImpl,
+            url,
+            { ...init, headers, body },
+            options?.ttfbTimeoutMs ?? UPSTREAM_TTFB_TIMEOUT_MS,
+          );
           const replayHeaders = new Headers(res.headers);
           replayHeaders.set("X-Magpie-Retry", "auth-refresh-once");
           res = new Response(res.body, { status: res.status, statusText: res.statusText, headers: replayHeaders });
+        } else if (refreshedAccess) {
+          const keptHeaders = new Headers(res.headers);
+          keptHeaders.set("X-Magpie-Sign-In", "kept");
+          res = new Response(res.body, {
+            status: res.status,
+            statusText: res.statusText,
+            headers: keptHeaders,
+          });
         }
       } catch (err) {
         if (err?.signIn === "expired") {
+          await finishTurn();
           return new Response(
             JSON.stringify({ error: { message: err.message, type: "auth_error" } }),
             {
@@ -798,31 +1134,81 @@ export function createPlugin({
             },
           );
         }
+        await finishTurn();
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: `DevEco 续期失败：${err?.message ?? String(err)}`,
+              type: "upstream_error",
+            },
+          }),
+          {
+            status: 503,
+            headers: {
+              "content-type": "application/json",
+              "X-Magpie-Sign-In": "kept",
+            },
+          },
+        );
       }
     }
 
-    const acctCatalog = catalogs.get(accountKey(auth));
-    const modelInfo =
-      acctCatalog?.allModels?.[upstreamModel] ??
-      acctCatalog?.models?.[upstreamModel] ??
-      DEFAULT_MODELS[upstreamModel];
+    try {
+      const acctCatalog = catalogs.get(accountKey(auth));
+      const modelInfo =
+        acctCatalog?.allModels?.[upstreamModel] ??
+        acctCatalog?.models?.[upstreamModel] ??
+        DEFAULT_MODELS[upstreamModel];
 
-    // 200 + JSON 业务错误信封必须先归一（A1），再走上下文溢出重写。
-    res = await normalizeBusinessEnvelope(res);
-    res = await normalizeErrorResponse(res, upstreamModel, modelInfo);
+      res = await normalizeBusinessEnvelope(res);
+      res = await normalizeErrorResponse(res, upstreamModel, modelInfo);
+      res = await normalizeRateLimitResponse(res);
+      if (res.status === 429) {
+        turnGate.defer(
+          gateKey,
+          (retryAfterOf({ retryAfter: res.headers.get("retry-after") }) || 1) * 1000,
+        );
+      }
 
-    if (!upstreamModel) return res;
+      if (!upstreamModel) {
+        await res.clone().text().catch(() => {});
+        await finishTurn();
+        return res;
+      }
 
-    if (isStream && res.body) {
-      return wrapStreamingResponse(
-        res,
-        () => exitQueue(access, upstreamModel, sessionId, chatId, taskId),
-        init?.signal,
+      const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+      let shouldStream = isStream && !!res.body && contentType.includes("text/event-stream");
+      if (isStream && res.ok && res.body && !shouldStream) {
+        shouldStream = await looksLikeSse(res);
+      }
+      if (shouldStream) {
+        return await wrapStreamingResponse(res, finishTurn, init?.signal);
+      }
+
+      if (res.status >= 400) {
+        await res.clone().text().catch(() => {});
+        await finishTurn();
+        return res;
+      }
+      return await wrapBodyCompletion(res, finishTurn);
+    } catch (err) {
+      await finishTurn();
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: `DevEco 响应处理失败：${err?.message ?? String(err)}`,
+            type: "upstream_error",
+          },
+        }),
+        {
+          status: 502,
+          headers: {
+            "content-type": "application/json",
+            "X-Magpie-Sign-In": "kept",
+          },
+        },
       );
     }
-
-    void exitQueue(access, upstreamModel, sessionId, chatId, taskId);
-    return res;
   };
 
   const usageOf = async (access) => {
@@ -841,22 +1227,22 @@ export function createPlugin({
       body = await res.json();
     } catch {}
 
+    const notBuilt =
+      res.status === 404 ||
+      res.status === 501 ||
+      (res.status === 401 && body?.code === 124002);
     if (
+      (res.status === 401 && body?.code !== 124002) ||
       body?.code === 401 ||
       body?.errorCode === 4016 ||
       body?.errorCode === 5002
     ) {
       throw expiredError("DevEco Code 登录已过期，请重新登录");
     }
-
-    const notBuilt =
-      res.status === 404 ||
-      res.status === 501 ||
-      (res.status === 401 && body?.code === 124002);
-    const disabled = res.status === 200 && body?.code === 409;
+    const disabled = res.status === 200 && String(body?.code) === "409";
 
     if (!notBuilt && !disabled) {
-      if (res.status !== 200 || body?.code !== 200) {
+      if (res.status !== 200 || !isSuccessCode(body?.code)) {
         throw new Error(body?.message || `DevEco 积分查询返回 HTTP ${res.status}`);
       }
       const num = (v) => (v === "" || v == null ? NaN : Number(v));
@@ -943,40 +1329,77 @@ export function createPlugin({
       id: PROVIDER,
       async models(provider, { auth } = {}) {
         if (auth?.type !== "oauth" || !auth.refresh) return provider.models;
-        const access = await accessOf(auth);
-        let res;
-        try {
-          res = await fetchImpl(
-            `${ENDPOINTS.studio}/codeGenie/modelConfig?localVersion=0&pluginVersion=CLI.${CLIENT_VERSION}`,
-            {
-              headers: {
-                Authorization: `Bearer ${access}`,
-                "Content-Type": "application/json",
-              },
-              signal: AbortSignal.timeout(15_000),
-            },
-          );
-        } catch {
+        const key = accountKey(auth);
+        const cached = catalogs.get(key);
+        if (cached && now() - (catalogFetchedAt.get(key) ?? 0) < CATALOG_TTL_MS) {
+          return Object.keys(cached.models).length ? cached.models : provider.models;
+        }
+        if (now() < (catalogRetryAt.get(key) ?? 0)) {
           return provider.models;
         }
+        const loading = catalogLoading.get(key);
+        if (loading) return loading;
 
-        if (res.status === 401 || res.status === 403) {
-          throw expiredError(`华为账号登录已失效（HTTP ${res.status}），请重新登录`);
-        }
-        if (!res.ok) {
-          throw new Error(`DevEco 模型列表请求失败（HTTP ${res.status}）`);
-        }
+        const load = (async () => {
+          let access = await accessOf(auth);
+          const requestModels = () =>
+            fetchImpl(
+              `${ENDPOINTS.studio}/codeGenie/modelConfig?localVersion=0&pluginVersion=CLI.${CLIENT_VERSION}`,
+              {
+                headers: {
+                  Authorization: `Bearer ${access}`,
+                  "Content-Type": "application/json",
+                },
+                signal: AbortSignal.timeout(15_000),
+              },
+            );
+          let res = await requestModels();
 
-        let body;
-        try {
-          body = await res.json();
-        } catch {
-          throw new Error("DevEco 模型列表返回了非 JSON 数据");
-        }
+          if (res.status === 401) {
+            access = await accessOf(auth, true);
+            res = await requestModels();
+          }
+          if (res.status === 401) {
+            throw expiredError("华为账号登录已失效（HTTP 401），请重新登录");
+          }
+          if (!res.ok) {
+            catalogFailedAt.set(key, now());
+            const retrySec = retryAfterOf({ retryAfter: res.headers.get("retry-after") });
+            catalogRetryAt.set(
+              key,
+              now() + Math.max(CATALOG_FAIL_TTL_MS, (retrySec || 30) * 1000),
+            );
+            return provider.models;
+          }
 
-        const parsed = parseModelConfig(body);
-        catalogs.set(accountKey(auth), parsed);
-        return Object.keys(parsed.models).length ? parsed.models : provider.models;
+          let body;
+          try {
+            body = await res.json();
+          } catch {
+            catalogFailedAt.set(key, now());
+            catalogRetryAt.set(key, now() + CATALOG_FAIL_TTL_MS);
+            return provider.models;
+          }
+
+          const parsed = parseModelConfig(body);
+          catalogs.set(key, parsed);
+          catalogFetchedAt.set(key, now());
+          catalogFailedAt.delete(key);
+          catalogRetryAt.delete(key);
+          return Object.keys(parsed.models).length ? parsed.models : provider.models;
+        })()
+          .catch((err) => {
+            catalogFailedAt.set(key, now());
+            catalogRetryAt.set(key, now() + CATALOG_FAIL_TTL_MS);
+            if (err?.signIn === "expired") throw err;
+            return provider.models;
+          })
+          .finally(() => {
+            catalogLoading.delete(key);
+          });
+
+        catalogLoading.set(key, load);
+        return load;
       },
     },
 
@@ -1097,7 +1520,24 @@ export function createPlugin({
 
       async loader(getAuth) {
         const auth = await getAuth();
-        if (auth?.type !== "oauth" || !auth.refresh) return {};
+        if (auth?.type !== "oauth" || !auth.refresh) {
+          return {
+            baseURL: maasBase(),
+            fetch: async () =>
+              new Response(
+                JSON.stringify({
+                  error: { message: "请先登录华为 DevEco 账号。", type: "auth_error" },
+                }),
+                {
+                  status: 401,
+                  headers: {
+                    "content-type": "application/json",
+                    "X-Magpie-Sign-In": "expired",
+                  },
+                },
+              ),
+          };
+        }
         return {
           baseURL: maasBase(),
           apiKey: "deveco-oauth",
@@ -1110,20 +1550,44 @@ export function createPlugin({
         if (auth?.type !== "oauth" || !auth.refresh) {
           return { windows: [], error: "请先登录华为 DevEco 账号" };
         }
-        try {
-          const access = await accessOf(auth);
-          const value = await usageOf(access);
-          return {
-            ...value,
-            ...(auth.username ? { user: auth.username } : {}),
-          };
-        } catch (err) {
-          return {
-            error: err?.message ?? String(err),
-            windows: [],
-            signIn: err?.signIn === "expired" ? "expired" : "kept",
-          };
+        const key = accountKey(auth);
+        const cached = usageCache.get(key);
+        if (cached && now() - cached.at < USAGE_SUCCESS_TTL_MS) return cached.value;
+        const failedAt = usageFailedAt.get(key);
+        if (failedAt && now() - failedAt < USAGE_FAIL_TTL_MS) {
+          return usageFailure.get(key) ?? { windows: [], error: "额度读取失败", signIn: "kept" };
         }
+        const loading = usageLoading.get(key);
+        if (loading) return loading;
+
+        const load = (async () => {
+          try {
+            const access = await accessOf(auth);
+            const value = await usageOf(access);
+            const result = {
+              ...value,
+              ...(auth.username ? { user: auth.username } : {}),
+            };
+            usageCache.set(key, { at: now(), value: result });
+            usageFailedAt.delete(key);
+            usageFailure.delete(key);
+            return result;
+          } catch (err) {
+            const result = {
+              error: err?.message ?? String(err),
+              windows: [],
+              signIn: err?.signIn === "expired" ? "expired" : "kept",
+            };
+            usageFailedAt.set(key, now());
+            usageFailure.set(key, result);
+            return result;
+          }
+        })().finally(() => {
+          usageLoading.delete(key);
+        });
+
+        usageLoading.set(key, load);
+        return load;
       },
     },
   };

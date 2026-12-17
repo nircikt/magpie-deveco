@@ -62,7 +62,14 @@ check(hooks.auth.methods?.length === 3, `auth.methods 三路登录（实际 ${ho
 check(hooks.auth.methods?.some((m) => /本机/.test(m.label ?? "")), "含本机 CLI 免扫码登录");
 
 // 4. 安全扫描：无真实 token / 本机绝对路径 / U+FFFD / 打印明文
-const files = ["index.mjs", "normalize.mjs", "src/cli-credential.mjs", "README.md", "package.json"];
+const files = [
+  "index.mjs",
+  "normalize.mjs",
+  "src/cli-credential.mjs",
+  "src/turn-gate.mjs",
+  "README.md",
+  "package.json",
+];
 for (const f of files) {
   const text = readFileSync(join(root, f), "utf8");
   check(!text.includes("\uFFFD"), `${f} 无 U+FFFD 替换字符`);

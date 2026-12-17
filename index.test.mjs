@@ -234,6 +234,14 @@ describe("sign-in & refresh", () => {
       (err) => err.signIn === "expired",
     );
   });
+
+  test("authorize with an already-aborted signal rejects as canceled", async () => {
+    const p = makePlugin(fakeStudio());
+    const flow = await p.auth.methods[0].authorize({}, { signal: AbortSignal.abort() });
+    const result = await flow.callback();
+    assert.equal(result.type, "failed");
+    assert.match(result.error, /登录已取消/);
+  });
 });
 
 describe("models & normalization", () => {
@@ -378,7 +386,7 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
     assert.equal(secondChat.headers.get("Chat-Id"), firstChat.headers.get("Chat-Id"));
   });
 
-  test("retries once with refreshed access token on upstream 401", async () => {
+  test("refreshes access but does not replay a billed POST by default", async () => {
     let chatCalls = 0;
     const studio = fakeStudio({
       "POST /sse/codeGenie/maas/v2/chat/completions": ({ headers }) => {
@@ -395,8 +403,9 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
       method: "POST",
       body: JSON.stringify({ model: "GLM-5.3", stream: true, messages: [{ role: "user", content: "hi" }] }),
     });
-    assert.equal(res.status, 200);
-    assert.equal(chatCalls, 2);
+    assert.equal(res.status, 401);
+    assert.equal(res.headers.get("x-magpie-sign-in"), "kept");
+    assert.equal(chatCalls, 1);
   });
 
   test("blocks European timezone with 451 and X-Magpie-Sign-In: kept", async () => {
@@ -453,6 +462,35 @@ describe("usage", () => {
     const s500 = fakeStudio({ "POST /codeGenie/credit/query": () => jsonRes(500, { code: 500, message: "busy" }) });
     const u500 = await makePlugin(s500, { now: () => 0 }).auth.usage(async () => auth);
     assert.equal(u500.signIn, "kept");
+  });
+
+  test("usage 并发单飞并缓存 60 秒结果", async () => {
+    let calls = 0;
+    const fetchImpl = async (url) => {
+      if (!String(url).includes("/codeGenie/credit/query")) throw new Error("unexpected request");
+      calls++;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return jsonRes(200, { code: 200, data: { availableCredit: 70 } });
+    };
+    const p = createPlugin({ fetchImpl, timezone: () => "Asia/Shanghai" });
+    const auth = { type: "oauth", access: "at", refresh: JWT, expires: Date.now() + 3_600_000 };
+    const [a, b] = await Promise.all([
+      p.auth.usage(() => Promise.resolve(auth)),
+      p.auth.usage(() => Promise.resolve(auth)),
+    ]);
+    assert.equal(calls, 1);
+    assert.equal(a.windows[0].balance, 70);
+    assert.equal(b.windows[0].balance, 70);
+    await p.auth.usage(() => Promise.resolve(auth));
+    assert.equal(calls, 1);
+  });
+
+  test("usage HTTP 401 即使没有业务 code 也标记 expired", async () => {
+    const fetchImpl = async () => new Response("", { status: 401 });
+    const p = createPlugin({ fetchImpl, timezone: () => "Asia/Shanghai" });
+    const auth = { type: "oauth", access: "at", refresh: JWT, expires: Date.now() + 3_600_000 };
+    const result = await p.auth.usage(() => Promise.resolve(auth));
+    assert.equal(result.signIn, "expired");
   });
 
   test("decodeJwt decodes payload safely", () => {

@@ -157,14 +157,15 @@ export function encodeAgentName(value) {
  * Derive a stable conversation key from the first user message so multi-turn
  * requests reuse the same Chat-Id even when system prompts contain volatile text.
  */
-export function conversationKey(body) {
+export function conversationKey(body, scope = "") {
   try {
     const messages = Array.isArray(body?.messages) ? body.messages : [];
     const firstUser =
       messages.find((m) => m && typeof m === "object" && m.role === "user") ??
       messages[0] ??
       "";
-    return createHash("sha256").update(JSON.stringify(firstUser)).digest("hex").slice(0, 32);
+    const head = scope ? JSON.stringify([String(scope), firstUser]) : JSON.stringify(firstUser);
+    return createHash("sha256").update(head).digest("hex").slice(0, 32);
   } catch {
     return hex();
   }
@@ -201,7 +202,13 @@ export function parseReasoningEfforts(raw) {
  *   - `visionModel`: discovered vision-capable fallback model id if any
  */
 export function parseModelConfig(body) {
-  if (body?.code !== 200 || !Array.isArray(body?.body?.inner_models)) {
+  const okCode =
+    body?.code === undefined ||
+    body?.code === null ||
+    ["0", "200", "ok", "success", "okay"].includes(
+      String(body.code).trim().toLowerCase(),
+    );
+  if (!okCode || !Array.isArray(body?.body?.inner_models)) {
     throw new Error("DevEco Code 未返回有效的模型列表");
   }
   const groups = body.body.inner_models;
