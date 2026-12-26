@@ -59,3 +59,10 @@ data: {"error":{"message":"New session request rate exceeded. Please retry later
 - 不是首帧、而是流中后到的错误帧，则以带 `status/type` 的流错误事件收场；
 - 上游在吐任何内容前关流算断流（502），不再冒充空回答；
 - 撞限流前若账本里还有 `exitSessionQueue` 失败过的会话，插件先重放 exit 释放槽位，再退避 1.2 秒原样重试**一次**（响应带 `X-DevEco-Retry: session-slot-once`）；仍失败才回 429。
+
+## 0.3.4 修正
+
+0.3.3 把流包装改成"只在消费者 pull 时读上游"，结果宿主拿到答案就停止读时，EOF 永远到不了，
+`exitSessionQueue` 与账号闸门都释放不了，下一轮实测被卡 15 秒。0.3.4 改回"start 即主动读完上游"，
+并去掉旧的 5ms `desiredSize` 轮询：既不空转，也不依赖宿主把流读完（新增回归用例
+"不消费响应体时 exitSessionQueue 仍被调用，下一轮不被闸门卡住"）。

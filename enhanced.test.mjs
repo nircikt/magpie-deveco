@@ -700,3 +700,37 @@ describe("增强 8：新会话限流自愈（释放残留槽位后重试一次�
     assert.equal(res.headers.get("x-deveco-retry"), null);
   });
 });
+
+// 宿主拿到答案就不再读流是常态：轮次的退出/闸门释放不能依赖消费者把流读完。
+describe("增强 9：宿主不读完流也必须释放槽位与闸门", () => {
+  test("不消费响应体时 exitSessionQueue 仍被调用，下一轮不被闸门卡住", async () => {
+    let chatCalls = 0;
+    let exitCalls = 0;
+    const fetchImpl = async (url) => {
+      if (String(url).includes("exitSessionQueue")) {
+        exitCalls++;
+        return jsonRes(200, { code: 200 });
+      }
+      chatCalls++;
+      return sseResponse([CONTENT_FRAME, frame("id: 1", "data: [DONE]")]);
+    };
+    const p = createPlugin({ fetchImpl, timezone: () => "Asia/Shanghai", options: { turnCooldownMs: 0 } });
+    const loader = (await p.auth.loader(() => Promise.resolve(AUTH))).fetch;
+
+    const first = await loader(CHAT_URL, { ...chatRequest, headers: { "x-deveco-session": "ses-lazy" } });
+    assert.equal(first.status, 200);
+    // 故意不读 body。
+    const deadline = Date.now() + 2000;
+    while (exitCalls === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(exitCalls, 1, "未消费的流也必须归还槽位");
+
+    const started = Date.now();
+    const second = await loader(CHAT_URL, { ...chatRequest, headers: { "x-deveco-session": "ses-next" } });
+    assert.equal(second.status, 200);
+    assert.ok(Date.now() - started < 1500, "闸门不得因为上一轮没被读完而卡住");
+    assert.equal(chatCalls, 2);
+    await second.text();
+  });
+});

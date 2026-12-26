@@ -1,6 +1,6 @@
 {
   "name": "magpie-deveco",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "DevEco Code (Huawei CodeGenie) provider for magpie with three sign-in methods, dynamic models, vision fallback, and quota display.",
   "type": "module",
   "main": "./index.mjs",

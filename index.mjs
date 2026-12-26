@@ -606,23 +606,14 @@ async function wrapStreamingResponse(
   const stream = new ReadableStream({
     start(controller) {
       controllerRef = controller;
+      // 主动把上游读完：轮次的退出（exitSessionQueue + 闸门释放）依赖 EOF，
+      // 只在消费者 pull 时读会让"宿主拿到答案就不再读"的流永远不结束，
+      // 下一轮就会卡在账号闸门上（实测卡 15 秒）。
+      void pump(controller);
     },
-    // 只在消费者真的读时才向上游要数据。旧实现用 5ms 轮询 desiredSize，
-    // 被宿主丢掉的流会一直空转、既不结束也不释放槽位。
     async pull(controller) {
-      if (finished) return;
-      try {
-        await pumpOnce(controller);
-      } catch (err) {
-        if (finished) return;
-        finished = true;
-        cleanup();
-        reader.cancel().catch(() => {});
-        await finish();
-        // 流中错误帧：把可分类的错误码带进 error 事件，宿主才能判限流/鉴权，
-        // 而不是把它读成 "the stream broke off before the model answered"。
-        controllerRef.error(surfaceStreamError(err));
-      }
+      // 由 start 里的 pump 驱动；这里只为满足流契约。
+      void controller;
     },
     cancel(reason) {
       if (finished) return finish();
@@ -632,84 +623,96 @@ async function wrapStreamingResponse(
     },
   });
 
-  async function pumpOnce(controller) {
-    for (;;) {
-      // 护栏在循环顶部、任何 continue 之前（AC9）。
-      if (pending.length > MAX_SSE_CARRY) throw new Error("DevEco SSE carry overflow");
-      // 首帧探测已经读掉的那一片先消费，再继续读上游。
-      let chunk;
-      if (headDone) {
-        chunk = { done: true };
-      } else if (prefix) {
-        chunk = { done: false, value: null };
-        prefix = "";
-      } else {
-        chunk = await Promise.race([reader.read(), idlePromise]);
-      }
-      if (chunk.done) {
-        finished = true;
-        if (pending) {
-          controller.enqueue(encoder.encode(rewriteContextOverflowSseLine(pending)));
-          pending = "";
+  async function pump(controller) {
+    try {
+      for (;;) {
+        // 护栏在循环顶部、任何 continue 之前（AC9）。
+        if (pending.length > MAX_SSE_CARRY) throw new Error("DevEco SSE carry overflow");
+        // 首帧探测已经读掉的那一片先消费，再继续读上游。
+        let chunk;
+        if (headDone) {
+          chunk = { done: true };
+        } else if (prefix) {
+          chunk = { done: false, value: null };
+          prefix = "";
+        } else {
+          chunk = await Promise.race([reader.read(), idlePromise]);
         }
-        cleanup();
-        await finish();
-        controller.close();
-        return;
-      }
-      if (chunk.value) pending += decoder.decode(chunk.value, { stream: true });
-      const lines = pending.split("\n");
-      pending = lines.pop() ?? "";
-      if (!lines.length) continue;
+        if (chunk.done) {
+          finished = true;
+          if (pending) {
+            controller.enqueue(encoder.encode(rewriteContextOverflowSseLine(pending)));
+            pending = "";
+          }
+          cleanup();
+          await finish();
+          controller.close();
+          return;
+        }
+        if (chunk.value) pending += decoder.decode(chunk.value, { stream: true });
+        const lines = pending.split("\n");
+        pending = lines.pop() ?? "";
+        if (!lines.length) continue;
 
-      // error-first + 能力/正文判定：真实 data 帧才续期，注释帧不续期。
-      let realData = false;
-      for (const line of lines) {
-        const bare = line.endsWith("\r") ? line.slice(0, -1) : line;
-        if (/^\s*:/.test(bare)) {
-          realData = true;
-          continue;
-        }
-        const m = /^data:\s*(.*)$/.exec(bare);
-        if (m && m[1] && m[1] !== "[DONE]") {
-          realData = true;
-          try {
-            const payload = JSON.parse(m[1]);
-            const code = payload?.code ?? payload?.error?.code ?? payload?.error_code;
-            const bad =
-              payload?.success === false ||
-              (payload?.error &&
-                typeof payload.error === "object" &&
-                (payload.error.message || payload.error.code)) ||
-              (code !== undefined &&
-                code !== null &&
-                !OPENAI_SUCCESS_CODES.has(String(code).toLowerCase()));
-            if (bad) {
-              // 流中限流帧：带上可分类的元信息，别再把限流当"流断了"。
-              const errText = JSON.stringify(payload);
-              throw Object.assign(
-                new Error(
-                  isSessionLimit(errText)
-                    ? rateLimitMessage(payload?.error?.message)
-                    : payload?.error?.message ?? "DevEco 上游错误",
-                ),
-                {
-                  upstream: true,
-                  payload,
-                  status: asApiError(200, payload, "").status,
-                  code: payload?.error?.code ?? payload?.code,
-                },
-              );
+        // error-first + 能力/正文判定：真实 data 帧才续期，注释帧不续期。
+        let realData = false;
+        for (const line of lines) {
+          const bare = line.endsWith("\r") ? line.slice(0, -1) : line;
+          if (/^\s*:/.test(bare)) {
+            realData = true;
+            continue;
+          }
+          const m = /^data:\s*(.*)$/.exec(bare);
+          if (m && m[1] && m[1] !== "[DONE]") {
+            realData = true;
+            try {
+              const payload = JSON.parse(m[1]);
+              const code = payload?.code ?? payload?.error?.code ?? payload?.error_code;
+              const bad =
+                payload?.success === false ||
+                (payload?.error &&
+                  typeof payload.error === "object" &&
+                  (payload.error.message || payload.error.code)) ||
+                (code !== undefined &&
+                  code !== null &&
+                  !OPENAI_SUCCESS_CODES.has(String(code).toLowerCase()));
+              if (bad) {
+                // 流中限流帧：带上可分类的元信息，别再把限流当"流断了"。
+                const errText = JSON.stringify(payload);
+                throw Object.assign(
+                  new Error(
+                    isSessionLimit(errText)
+                      ? rateLimitMessage(payload?.error?.message)
+                      : payload?.error?.message ?? "DevEco 上游错误",
+                  ),
+                  {
+                    upstream: true,
+                    payload,
+                    status: asApiError(200, payload, "").status,
+                    code: payload?.error?.code ?? payload?.code,
+                  },
+                );
+              }
+            } catch (err) {
+              if (err?.upstream) throw err; // 错误帧必须打断流，不能当正文吞
             }
-          } catch (err) {
-            if (err?.upstream) throw err; // 错误帧必须打断流，不能当正文吞
           }
         }
-      }
-      if (realData) lastDataAt = Date.now();
-      const rewritten = lines.map((line) => rewriteContextOverflowSseLine(line)).join("\n") + "\n";
-      controller.enqueue(encoder.encode(rewritten));
-      return;
+        if (realData) lastDataAt = Date.now();
+        const rewritten = lines.map((line) => rewriteContextOverflowSseLine(line)).join("\n") + "\n";
+        controller.enqueue(encoder.encode(rewritten));
+    }
+    } catch (err) {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      reader.cancel().catch(() => {});
+      await finish();
+      // 流中错误帧：把可分类的错误码带进 error 事件，宿主才能判限流/鉴权，
+      // 而不是把它读成 "the stream broke off before the model answered"。
+      try {
+        controller.error(surfaceStreamError(err));
+      } catch {}
     }
   }
 
