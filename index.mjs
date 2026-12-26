@@ -58,6 +58,12 @@ const isSuccessCode = (code) =>
   OPENAI_SUCCESS_CODES.has(String(code).trim().toLowerCase());
 const TURN_COOLDOWN_MS = 1_000;
 const TURN_QUEUE_MAX = 3;
+// 每个账号最多记住多少条"还开着的上游会话"，用于限流自愈时释放槽位。
+const LIVE_SESSION_LEDGER_MAX = 8;
+// 自愈重试前的短暂退避（只在首帧限流、零正文的情况下发生）。
+const SESSION_LIMIT_RETRY_DELAY_MS = 1_200;
+// 交回 429 后让同账号的下一次请求慢一点，避免宿主立刻重打把槽位又占满。
+const SESSION_LIMIT_GATE_DEFER_MS = 2_000;
 const CATALOG_TTL_MS = 10 * 60_000;
 const CATALOG_FAIL_TTL_MS = 30_000;
 const RATE_LIMIT_RETRY_AFTER_SEC = 20;
@@ -66,6 +72,26 @@ const USAGE_SUCCESS_TTL_MS = 60_000;
 const USAGE_FAIL_TTL_MS = 5_000;
 const RATE_LIMIT_TEXT_RE =
   /rate[\s_-]*limit|rate[\s_-]*exceeded|too many requests|new session request|high demand|server.*overload|限流|频繁|新会话|请求频率/i;
+
+// 厂商的"新会话"并发槽位限流（实测 403 UserSessionLimitExceeded）。
+// 上游用 HTTP 200 + SSE `event: error` 帧表达，按响应码分类永远走不到 429，
+// 必须让 HTTP 层、200 信封层、SSE 帧层共用同一判据。
+const SESSION_LIMIT_RE =
+  /UserSessionLimitExceeded|New session request rate|会话请求.*(?:过多|频繁|超限)|会话数.*(?:上限|超限)/i;
+const isSessionLimit = (...parts) => SESSION_LIMIT_RE.test(parts.filter(Boolean).join(" "));
+
+// 上游限流统一文案：把"看起来像上游挂了"的报错改写成可操作的限流说明。
+// 幂等：同一条错误可能经过 HTTP 层 → 信封层 → 首帧层多次归一，别层层加码。
+const SESSION_LIMIT_MESSAGE_PREFIX = "DevEco 新会话并发已达上限";
+const rateLimitMessage = (detail) => {
+  const text = String(detail || "New session request rate exceeded.");
+  if (text.startsWith(SESSION_LIMIT_MESSAGE_PREFIX)) return text;
+  return (
+    `${SESSION_LIMIT_MESSAGE_PREFIX}（上游限流，账号本身没坏）：${text} ` +
+    `约 ${RATE_LIMIT_RETRY_AFTER_SEC} 秒后再试即可；` +
+    "若本机同时开着 DevEco Code CLI/IDE 或别的会话占着槽位，先关掉它们再试。"
+  );
+};
 
 const AUTH_HEADERS = {
   "User-Agent":
@@ -86,6 +112,38 @@ const REAL_NAME_REQUIRED =
   "该华为账号尚未完成实名认证，请先完成华为账号实名认证后再重新登录。";
 
 const expiredError = (message) => Object.assign(new Error(message), { signIn: "expired" });
+
+// 额度数值展示：大整数给千分位，小数保留一位后再去掉多余的 .0。
+const fmtNum = (value) => {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return String(value ?? "");
+  const rounded = Math.round(n * 10) / 10;
+  const fixed = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+  return fixed.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+};
+
+// queryUsageQuota 的 usage 是按模型拆的镜像：每个模型键都报同一个共享池。
+// 取"最大值"当池总量而不是"求和"——求和会把一个池乘上模型数量；
+// 取第一项又会在上游改顺序后漂移。
+function summariseQuotaPool(usage) {
+  const rows = Object.values(usage ?? {})
+    .map((u) => ({ used: Number(u?.used), total: Number(u?.total) }))
+    .filter((r) => Number.isFinite(r.used) && Number.isFinite(r.total) && r.total > 0);
+  if (!rows.length) return null;
+  return rows.reduce((best, row) => (row.total > best.total ? row : best));
+}
+
+// 窗口名按厂商的 periodHours 生成：实测 userHourly 是 24 小时池，
+// 照 key 直译成"每小时额度"会让卡片出现"每小时额度…4 分钟后重置"。
+function quotaWindowName(hours, fallback = "额度窗口") {
+  if (!Number.isFinite(hours) || hours <= 0) return fallback;
+  if (hours === 1) return "每小时额度";
+  if (hours === 24) return "每日额度";
+  if (hours === 24 * 7) return "每周额度";
+  if (hours === 24 * 30) return "每月额度";
+  if (hours % 24 === 0) return `每 ${hours / 24} 天额度`;
+  return `每 ${hours} 小时额度`;
+}
 
 // --- Loopback OAuth callback server ------------------------------------------
 
@@ -313,7 +371,189 @@ async function signedIn(fetchImpl, jwt, now = Date.now()) {
 
 // --- Response wrappers -------------------------------------------------------
 
-async function wrapStreamingResponse(res, onEnd, signal) {
+// 首帧错误检测：上游把限流/鉴权写成 HTTP 200 + SSE `event: error` 首帧，
+// 首字节前能判定就整条流换成带真实状态码的响应（宿主才能退避/换号），
+// 而不是让宿主看到 "the stream broke off before the model answered"。
+const SSE_HEAD_BYTES = 64 * 1024;
+const SSE_HEAD_WAIT_MS = 5_000;
+
+// 按 SSE 规范把一条事件切成 field 列表：注释行(心跳)不算内容，
+// data 多行按顺序用换行拼接，event 决定这是不是错误事件。
+function inspectSseBlock(block) {
+  let event = "";
+  const data = [];
+  for (const raw of block.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (!line) continue;
+    if (/^\s*:/.test(line)) continue;
+    const ev = /^event:\s*(\S+)/i.exec(line);
+    if (ev) {
+      event = ev[1];
+      continue;
+    }
+    const given = /^data:?(.*)$/.exec(line);
+    if (given) data.push(given[1]);
+  }
+  const dataText = data.join("\n").trim();
+  const eventIsError = /^(?:error|fail|failed)$/i.test(event);
+  if (!eventIsError && !dataText) return { kind: "skip" }; // 纯注释/心跳帧，继续等
+
+  let payload;
+  let parsed = false;
+  if (dataText) {
+    try {
+      payload = JSON.parse(dataText);
+      parsed = true;
+    } catch {
+      // 非 JSON 的纯文本 data 帧：DevEco 也用这种形态发限流/停机提示。
+      if (eventIsError || RATE_LIMIT_TEXT_RE.test(dataText) || isSessionLimit(dataText)) {
+        return { kind: "error", error: asApiError(200, { error: { message: dataText, type: event || "upstream_error" } }) };
+      }
+    }
+  }
+  if (parsed) {
+    const code = payload?.code ?? payload?.error?.code ?? payload?.error_code;
+    const broken =
+      payload?.success === false ||
+      (payload?.error !== undefined &&
+        payload?.error !== null &&
+        (typeof payload.error === "string"
+          ? payload.error.length > 0
+          : Boolean(payload.error.message || payload.error.code))) ||
+      !isSuccessCode(code);
+    if (broken) return { kind: "error", error: asApiError(200, payload, "") };
+  }
+  return { kind: "content" };
+}
+
+function peekSseHead(reader, decoder, signal) {
+  return new Promise((resolve, reject) => {
+    let text = "";
+    let scanned = 0;
+    let settled = false;
+    const timer = setTimeout(
+      () => settle({ text, verdict: { kind: "pending" }, done: false }),
+      SSE_HEAD_WAIT_MS,
+    );
+    timer.unref?.();
+    const onAbort = () => settle({ text, verdict: { kind: "pending" }, done: false });
+    const settle = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve(value);
+    };
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    const pump = async () => {
+      try {
+        for (;;) {
+          if (settled) return;
+          const boundary = text.indexOf("\n\n", scanned);
+          if (boundary !== -1) {
+            const verdict = inspectSseBlock(text.slice(scanned, boundary));
+            scanned = boundary + 2;
+            // 只跳过心跳/注释帧；遇到第一条真实帧就定性质，绝不把正文帧当错误。
+            if (verdict.kind !== "skip") return settle({ text, verdict, done: false });
+            continue;
+          }
+          if (text.length >= SSE_HEAD_BYTES) {
+            return settle({ text, verdict: { kind: "pending" }, done: false });
+          }
+          const { done, value } = await reader.read();
+          if (done) {
+            const verdict = text.trim() ? { kind: "content" } : { kind: "empty" };
+            return settle({ text, verdict, done: true });
+          }
+          text += decoder.decode(value, { stream: true });
+        }
+      } catch (err) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener?.("abort", onAbort);
+        reject(err);
+      }
+    };
+    void pump();
+  });
+}
+// 流中错误帧转到 ReadableStream 的 error 事件：保留可分类的 status/type，
+// 宿主据此判断限流/鉴权，不再统一读成"流断了"。
+function surfaceStreamError(err) {
+  if (!err?.upstream) return err;
+  return Object.assign(new Error(err.message), {
+    ...(Number.isFinite(err.status) ? { status: err.status } : {}),
+    ...(err.code !== undefined ? { code: err.code } : {}),
+    type: err.status === 429 ? "rate_limit_error" : "upstream_error",
+  });
+}
+
+function responseFromError(err, upstreamText) {
+  const status = err?.status ?? 502;
+  const headers = new Headers({ "content-type": "application/json" });
+  headers.set("X-Magpie-Sign-In", status === 401 ? "expired" : "kept");
+  if (status === 429) {
+    headers.set("Retry-After", String(retryAfterOf(err) || RATE_LIMIT_RETRY_AFTER_SEC));
+    headers.set("X-DevEco-Limit", isSessionLimit(err?.code, err?.message, upstreamText) ? "session" : "rate");
+  }
+  return new Response(
+    JSON.stringify({
+      error: {
+        message: isSessionLimit(err?.code, err?.message)
+          ? rateLimitMessage(err.message)
+          : err?.message ?? String(err ?? "DevEco 上游错误"),
+        type: status === 429 ? "rate_limit_error" : status === 401 ? "auth_error" : "upstream_error",
+        code: err?.code,
+      },
+    }),
+    { status, headers },
+  );
+}
+
+async function wrapStreamingResponse(
+  res,
+  onEnd,
+  signal,
+  { detectHeadError = false, deferTurnEnd = false } = {},
+) {
+  const decoder = new TextDecoder();
+  const reader = res.body ? res.body.getReader() : null;
+  let prefix = "";
+  let headDone = !!res.body ? false : true;
+
+  if (detectHeadError && reader) {
+    const endHead = async () => {
+      if (deferTurnEnd) return;
+      await Promise.resolve().then(onEnd).catch(() => {});
+    };
+    let head;
+    try {
+      head = await peekSseHead(reader, decoder, signal);
+    } catch (err) {
+      void reader.cancel().catch(() => {});
+      await endHead();
+      return responseFromError(err, "");
+    }
+    prefix = head.text;
+    headDone = head.done;
+    if (head.verdict?.error) {
+      // 上游 200 + 首帧错误：必须整条换掉，不能把限流当流内容吞掉。
+      void reader.cancel().catch(() => {});
+      await endHead();
+      return responseFromError(head.verdict.error, prefix);
+    }
+    if (head.verdict?.kind === "empty") {
+      // 上游在吐任何内容前就关了流：这是断流，不是空回答。
+      void reader.cancel().catch(() => {});
+      await endHead();
+      return responseFromError(
+        Object.assign(new Error("DevEco 上游在返回任何内容前关闭了流，请重试。"), { status: 502 }),
+        prefix,
+      );
+    }
+  }
+
   let finished = false;
   let finishPromise = null;
   const finish = () => {
@@ -325,15 +565,13 @@ async function wrapStreamingResponse(res, onEnd, signal) {
     return finishPromise;
   };
 
-  if (!res.body) {
+  if (!reader) {
     await finish();
     return res;
   }
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
   const encoder = new TextEncoder();
-  let pending = "";
+  let pending = prefix;
   let lastDataAt = Date.now();
   let controllerRef;
   let onAbort;
@@ -368,11 +606,23 @@ async function wrapStreamingResponse(res, onEnd, signal) {
   const stream = new ReadableStream({
     start(controller) {
       controllerRef = controller;
-      pump();
     },
+    // 只在消费者真的读时才向上游要数据。旧实现用 5ms 轮询 desiredSize，
+    // 被宿主丢掉的流会一直空转、既不结束也不释放槽位。
     async pull(controller) {
-      // 兼容生产模板的 pull 驱动形态：start 已启动 pump，这里不重复驱动。
-      void controller;
+      if (finished) return;
+      try {
+        await pumpOnce(controller);
+      } catch (err) {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        reader.cancel().catch(() => {});
+        await finish();
+        // 流中错误帧：把可分类的错误码带进 error 事件，宿主才能判限流/鉴权，
+        // 而不是把它读成 "the stream broke off before the model answered"。
+        controllerRef.error(surfaceStreamError(err));
+      }
     },
     cancel(reason) {
       if (finished) return finish();
@@ -382,79 +632,84 @@ async function wrapStreamingResponse(res, onEnd, signal) {
     },
   });
 
-  async function waitForDemand(controller) {
-    while (
-      controller.desiredSize !== null &&
-      controller.desiredSize <= 0 &&
-      !finished
-    ) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-  }
-
-  async function pump() {
-    try {
-      while (true) {
-        // 护栏在循环顶部、任何 continue 之前（AC9）。
-        if (pending.length > MAX_SSE_CARRY) throw new Error("DevEco SSE carry overflow");
-        const { done, value } = await Promise.race([reader.read(), idlePromise]);
-        if (done) {
-          finished = true;
-          if (pending) {
-            controllerRef.enqueue(encoder.encode(rewriteContextOverflowSseLine(pending)));
-            pending = "";
-          }
-          cleanup();
-          await finish();
-          controllerRef.close();
-          return;
-        }
-        pending += decoder.decode(value, { stream: true });
-        const lines = pending.split("\n");
-        pending = lines.pop() ?? "";
-        if (lines.length) {
-          // error-first + 能力/正文判定：真实 data 帧才续期，注释帧不续期。
-          let realData = false;
-          for (const line of lines) {
-            const bare = line.endsWith("\r") ? line.slice(0, -1) : line;
-            if (/^\s*:/.test(bare)) {
-              realData = true;
-              continue;
-            }
-            const m = /^data:\s*(.*)$/.exec(bare);
-            if (m && m[1] && m[1] !== "[DONE]") {
-              realData = true;
-              try {
-                const payload = JSON.parse(m[1]);
-                const code = payload?.code ?? payload?.error?.code ?? payload?.error_code;
-                const bad =
-                  payload?.success === false ||
-                  (payload?.error &&
-                    typeof payload.error === "object" &&
-                    (payload.error.message || payload.error.code)) ||
-                  (code !== undefined &&
-                    code !== null &&
-                    !OPENAI_SUCCESS_CODES.has(String(code).toLowerCase()));
-                if (bad) throw Object.assign(new Error(payload?.error?.message ?? "DevEco 上游错误"), { upstream: true, payload });
-              } catch (err) {
-                if (err?.upstream) throw err; // 错误帧必须打断流，不能当正文吞
-              }
-            }
-          }
-          if (realData) lastDataAt = Date.now();
-          const rewritten = lines.map((line) => rewriteContextOverflowSseLine(line)).join("\n") + "\n";
-          await waitForDemand(controllerRef);
-          controllerRef.enqueue(encoder.encode(rewritten));
-        }
+  async function pumpOnce(controller) {
+    for (;;) {
+      // 护栏在循环顶部、任何 continue 之前（AC9）。
+      if (pending.length > MAX_SSE_CARRY) throw new Error("DevEco SSE carry overflow");
+      // 首帧探测已经读掉的那一片先消费，再继续读上游。
+      let chunk;
+      if (headDone) {
+        chunk = { done: true };
+      } else if (prefix) {
+        chunk = { done: false, value: null };
+        prefix = "";
+      } else {
+        chunk = await Promise.race([reader.read(), idlePromise]);
       }
-    } catch (err) {
-      if (!finished) {
+      if (chunk.done) {
         finished = true;
+        if (pending) {
+          controller.enqueue(encoder.encode(rewriteContextOverflowSseLine(pending)));
+          pending = "";
+        }
         cleanup();
-        reader.cancel().catch(() => {});
         await finish();
-        controllerRef.error(err);
+        controller.close();
+        return;
       }
+      if (chunk.value) pending += decoder.decode(chunk.value, { stream: true });
+      const lines = pending.split("\n");
+      pending = lines.pop() ?? "";
+      if (!lines.length) continue;
+
+      // error-first + 能力/正文判定：真实 data 帧才续期，注释帧不续期。
+      let realData = false;
+      for (const line of lines) {
+        const bare = line.endsWith("\r") ? line.slice(0, -1) : line;
+        if (/^\s*:/.test(bare)) {
+          realData = true;
+          continue;
+        }
+        const m = /^data:\s*(.*)$/.exec(bare);
+        if (m && m[1] && m[1] !== "[DONE]") {
+          realData = true;
+          try {
+            const payload = JSON.parse(m[1]);
+            const code = payload?.code ?? payload?.error?.code ?? payload?.error_code;
+            const bad =
+              payload?.success === false ||
+              (payload?.error &&
+                typeof payload.error === "object" &&
+                (payload.error.message || payload.error.code)) ||
+              (code !== undefined &&
+                code !== null &&
+                !OPENAI_SUCCESS_CODES.has(String(code).toLowerCase()));
+            if (bad) {
+              // 流中限流帧：带上可分类的元信息，别再把限流当"流断了"。
+              const errText = JSON.stringify(payload);
+              throw Object.assign(
+                new Error(
+                  isSessionLimit(errText)
+                    ? rateLimitMessage(payload?.error?.message)
+                    : payload?.error?.message ?? "DevEco 上游错误",
+                ),
+                {
+                  upstream: true,
+                  payload,
+                  status: asApiError(200, payload, "").status,
+                  code: payload?.error?.code ?? payload?.code,
+                },
+              );
+            }
+          } catch (err) {
+            if (err?.upstream) throw err; // 错误帧必须打断流，不能当正文吞
+          }
+        }
+      }
+      if (realData) lastDataAt = Date.now();
+      const rewritten = lines.map((line) => rewriteContextOverflowSseLine(line)).join("\n") + "\n";
+      controller.enqueue(encoder.encode(rewritten));
+      return;
     }
   }
 
@@ -571,14 +826,19 @@ function asApiError(status, payload, retryAfter) {
     return out;
   }
   const lower = code.toLowerCase();
+  const errType = String(err?.type ?? payload?.type ?? "");
   let mapped = status;
   if (/401|unauthor|token.*expire|login.*expire/i.test(code) || /未登录|登录已过期|登录失效/.test(message)) mapped = 401;
-  else if (RATE_LIMIT_TEXT_RE.test(lower + " " + message)) {
+  else if (isSessionLimit(code, errType, message) || RATE_LIMIT_TEXT_RE.test(lower + " " + message)) {
+    // 上游把新会话限流写成 code 403（UserSessionLimitExceeded）：它是限流不是权限，
+    // 映射成 429 + Retry-After，宿主才会换号/退避，而不是当模型级 403 搁置模型。
     mapped = 429;
   }
   else if (/not.*found|model.*not.*support|unsupported|模型.*不支持/.test(lower + message)) mapped = 404;
   else if (mapped === 200) mapped = 502;
-  const out = Object.assign(new Error(message), { status: mapped, code: code || undefined });
+  const finalMessage =
+    mapped === 429 && isSessionLimit(code, errType, message) ? rateLimitMessage(message) : message;
+  const out = Object.assign(new Error(finalMessage), { status: mapped, code: code || undefined });
   if (retryAfter) out.retryAfter = retryAfter;
   return out;
 }
@@ -614,6 +874,7 @@ async function normalizeBusinessEnvelope(res) {
   headers.set("X-Magpie-Sign-In", err.status === 401 ? "expired" : "kept");
   if (err.status === 429) {
     headers.set("Retry-After", String(retryAfterOf(err) || RATE_LIMIT_RETRY_AFTER_SEC));
+    headers.set("X-DevEco-Limit", "session");
   }
   return new Response(
     err.overflow
@@ -653,16 +914,25 @@ async function normalizeRateLimitResponse(res) {
     payload?.message ??
     (typeof payload?.error === "string" ? payload.error : "") ??
     "";
-  if (res.status === 403 && !RATE_LIMIT_TEXT_RE.test(`${detail} ${text}`)) return res;
+  const sessionLimited = isSessionLimit(detail, text);
+  if (res.status === 403 && !sessionLimited && !RATE_LIMIT_TEXT_RE.test(`${detail} ${text}`)) {
+    return res;
+  }
   const headers = new Headers(res.headers);
   if (!retryAfterOf({ retryAfter: headers.get("retry-after") })) {
     headers.set("Retry-After", String(RATE_LIMIT_RETRY_AFTER_SEC));
   }
   headers.set("X-Magpie-Sign-In", "kept");
+  if (sessionLimited) headers.set("X-DevEco-Limit", "session");
   if (res.status === 403) {
     return new Response(
       JSON.stringify({
-        error: { message: detail || "DevEco 请求频率超限，请稍后重试。", type: "rate_limit_error" },
+        error: {
+          message: sessionLimited
+            ? rateLimitMessage(detail)
+            : detail || "DevEco 请求频率超限，请稍后重试。",
+          type: "rate_limit_error",
+        },
       }),
       { status: 429, headers },
     );
@@ -729,6 +999,10 @@ export function createPlugin({
   // Per-session Chat-Id map (capped at 500 to avoid unbounded growth)
   const chatIds = new Map();
   // Per-JWT renewed access tokens (supports multi-account without cross-talk)
+  // 本账号仍然开着的上游会话：会话被新建后必须 exitSessionQueue 才会释放槽位，
+  // 进程崩/被宿主杀掉时残留的会话会一直占着，直到上游超时。
+  // 撞到"新会话并发超限"时用它做一次自愈（先释放残留，再重试一次）。
+  const liveSessions = new Map();
   const renewed = new Map();
   // In-flight single-flight refresh promises keyed by JWT
   const refreshing = new Map();
@@ -839,11 +1113,10 @@ export function createPlugin({
               code !== null &&
               !OPENAI_SUCCESS_CODES.has(String(code).toLowerCase()));
           if (bad && retriesLeft > 0) {
-            return new Promise((resolve) => setTimeout(resolve, 500)).then(() =>
-              attempt(retriesLeft - 1),
-            );
+            await new Promise((resolve) => setTimeout(resolve, 500));
+            return attempt(retriesLeft - 1);
           }
-          return undefined;
+          return !bad;
         })
         .catch(() => {
           if (retriesLeft > 0) {
@@ -851,16 +1124,45 @@ export function createPlugin({
               attempt(retriesLeft - 1),
             );
           }
+          return false;
         });
 
-    const release = attempt(1).catch(() => {});
+    // 返回 true 才算槽位真的释放了：失败的 exit 留在账本里，等下一次限流自愈重放。
+    const release = attempt(1).catch(() => false);
     return Promise.race([
       release,
       new Promise((resolve) => {
-        const timer = setTimeout(resolve, EXIT_QUEUE_GRACE_MS);
+        const timer = setTimeout(resolve, EXIT_QUEUE_GRACE_MS, false);
         timer.unref?.();
       }),
-    ]).catch(() => {});
+    ])
+      .then((ok) => ok === true)
+      .catch(() => false);
+  };
+
+  // 撞到"新会话并发超限"时的自愈：先释放本账号还挂着的上游会话槽位，
+  // 释放成功（真的还有残留会话）才值得重试一次，否则直接按 429 交回宿主。
+  const releaseStaleSessions = async (access, key, keepSessionId) => {
+    if (!access) return 0;
+    const ledger = liveSessions.get(key);
+    if (!ledger?.size) return 0;
+    const targets = [...ledger.entries()].filter(([sid]) => sid !== keepSessionId);
+    if (!targets.length) return 0;
+    const batch = targets.slice(-LIVE_SESSION_LEDGER_MAX);
+    const results = await Promise.all(
+      batch.map(([sid, meta]) =>
+        exitQueue(access, meta.model || "", sid, meta.chatId, meta.taskId)
+          .then((ok) => ({ sid, ok }))
+          .catch(() => ({ sid, ok: false })),
+      ),
+    );
+    let freed = 0;
+    for (const { sid, ok } of results) {
+      if (!ok) continue;
+      ledger.delete(sid);
+      freed++;
+    }
+    return freed;
   };
 
   const chat = async (getAuth, input, init) => {
@@ -1013,6 +1315,16 @@ export function createPlugin({
     headers.set("X-DevEco-Improvement-Enabled", String(improvementEnabled));
 
     const gateKey = accountKey(auth);
+    // 记账：这条会话一旦被上游接受，就必须在结束时 exitSessionQueue 释放槽位。
+    {
+      const ledger = liveSessions.get(gateKey) ?? new Map();
+      ledger.delete(sessionId);
+      ledger.set(sessionId, { model: upstreamModel, chatId, taskId });
+      while (ledger.size > LIVE_SESSION_LEDGER_MAX) {
+        ledger.delete(ledger.keys().next().value);
+      }
+      liveSessions.set(gateKey, ledger);
+    }
     const admitted = await turnGate.acquire(gateKey, init?.signal);
     if (admitted === "abandoned") {
       return new Response(
@@ -1050,9 +1362,12 @@ export function createPlugin({
       if (released) return;
       released = true;
       try {
-        if (upstreamModel) {
-          await exitQueue(access, upstreamModel, sessionId, chatId, taskId);
-        }
+        // 只有 exit 真的成功才销账：失败的会话留在账本里，
+        // 下一次撞到"新会话并发超限"时由自愈流程重放 exit 再重试。
+        const freed = upstreamModel
+          ? await exitQueue(access, upstreamModel, sessionId, chatId, taskId)
+          : false;
+        if (freed) liveSessions.get(gateKey)?.delete(sessionId);
       } finally {
         turnGate.release(gateKey);
       }
@@ -1182,7 +1497,55 @@ export function createPlugin({
         shouldStream = await looksLikeSse(res);
       }
       if (shouldStream) {
-        return await wrapStreamingResponse(res, finishTurn, init?.signal);
+        let streamed = await wrapStreamingResponse(res, finishTurn, init?.signal, {
+          detectHeadError: res.ok,
+          // 首帧限流时要能自愈重试一次，所以这一层先不要把回合结掉。
+          deferTurnEnd: true,
+        });
+        if (
+          streamed.status === 429 &&
+          streamed.headers.get("x-deveco-limit") === "session" &&
+          options?.sessionLimitRecovery !== false &&
+          !init?.signal?.aborted
+        ) {
+          // 残留会话（上次进程被杀/宿主取消）会一直占槽位：先释放，再原样重试一次。
+          const freed = await releaseStaleSessions(access, gateKey, sessionId);
+          if (freed > 0) {
+            await new Promise((resolve) => {
+              const timer = setTimeout(resolve, SESSION_LIMIT_RETRY_DELAY_MS);
+              timer.unref?.();
+            });
+            try {
+              const retried = await fetchWithTtfbTimeout(
+                fetchImpl,
+                url,
+                { ...init, headers, body },
+                options?.ttfbTimeoutMs ?? UPSTREAM_TTFB_TIMEOUT_MS,
+              );
+              const retriedHeaders = new Headers(retried.headers);
+              retriedHeaders.set("X-DevEco-Retry", "session-slot-once");
+              streamed = await wrapStreamingResponse(
+                new Response(retried.body, {
+                  status: retried.status,
+                  statusText: retried.statusText,
+                  headers: retriedHeaders,
+                }),
+                finishTurn,
+                init?.signal,
+                { detectHeadError: retried.ok, deferTurnEnd: true },
+              );
+            } catch {
+              // 重试本身失败就按原来的 429 交回宿主，不掩盖原始限流原因。
+            }
+          }
+          if (streamed.status === 429) {
+            turnGate.defer(gateKey, SESSION_LIMIT_GATE_DEFER_MS);
+          }
+        }
+        // 首帧错误已由本层换成普通 JSON 响应，回合必须在这里结束；
+        // 真正的流由 wrapStreamingResponse 在读完/取消时结束（不能提前释放槽位）。
+        if (streamed.status >= 400) await finishTurn();
+        return streamed;
       }
 
       if (res.status >= 400) {
@@ -1282,30 +1645,47 @@ export function createPlugin({
     }
 
     const windows = [];
-    for (const [key, name, span] of [
+    for (const [key, fallbackName, fallbackSpan] of [
       ["userHourly", "每小时额度", 3600],
       ["userWeekly", "每周额度", 7 * 86400],
       ["userMonthly", "每月额度", 30 * 86400],
     ]) {
       const w = quota?.data?.[key];
       if (!w?.enabled) continue;
-      const u = Object.values(w.usage ?? {})[0];
-      const used = Number(u?.used);
-      const total = Number(u?.total);
+      const pool = summariseQuotaPool(w.usage);
       // 厂商没报真实数就省略 used，绝不填 0（0=已用尽，会把空账号排到队首）。
-      if (!(Number.isFinite(used) && Number.isFinite(total) && total > 0)) continue;
+      if (!pool) continue;
       const at = Date.parse(w.nextResetTime ?? "");
+      // periodHours 才是厂商的权威周期：userHourly 实测 periodHours=24、零点重置，
+      // 硬写"每小时额度 + 3600"会让卡片上出现"每小时额度…4 分钟后重置"这种自相矛盾。
+      const hours = Number(w.periodHours);
+      const hasHours = Number.isFinite(hours) && hours > 0;
       windows.push({
-        name,
-        used: Math.min(100, Math.max(0, (used / total) * 100)),
-        amount: used,
-        limit: total,
-        span,
+        name: hasHours ? quotaWindowName(hours, fallbackName) : fallbackName,
+        // 上游把额度按模型拆成 N 份、但每份都是同一个共享池的镜像：
+        // used 用池比例参与路由，display 直接把"总额度/已用/剩余"写成一行。
+        used: Math.min(100, Math.max(0, (pool.used / pool.total) * 100)),
+        amount: pool.used,
+        limit: pool.total,
+        display:
+          `总额度 ${fmtNum(pool.total)} · 已用 ${fmtNum(pool.used)}` +
+          ` · 剩余 ${fmtNum(Math.max(0, pool.total - pool.used))}`,
+        unit: "tokens",
+        span: hasHours ? Math.round(hours * 3600) : fallbackSpan,
         ...(Number.isFinite(at) ? { resetsAt: new Date(at).toISOString() } : {}),
       });
     }
     if (!windows.length) throw new Error("DevEco 未返回任何可用额度窗口");
-    return { windows };
+    // 只读诊断：credit/query 当前回 `code 124002 用户修改的审核状态非法`（HTTP 401），
+    // 插件已回退到 queryUsageQuota；把原因写进 aside，方便判断积分制是否真开通过。
+    const creditNote = notBuilt
+      ? "积分接口未对该账号开通（credit/query 回 401/124002），额度按新会话周期计算"
+      : "积分余额接口不可用，已改用小时/周/月额度窗口";
+    return {
+      plan: "DevEco Code 新会话额度",
+      windows,
+      aside: creditNote,
+    };
   };
 
   return {
